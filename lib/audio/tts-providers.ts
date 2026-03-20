@@ -91,6 +91,7 @@
 
 import type { TTSModelConfig } from './types';
 import { TTS_PROVIDERS } from './constants';
+import { spawn } from 'child_process';
 
 /**
  * Result of TTS generation
@@ -129,6 +130,9 @@ export async function generateTTS(
 
     case 'qwen-tts':
       return await generateQwenTTS(config, text);
+
+    case 'gemini-tts':
+      return await generateGeminiTTS(config, text);
 
     case 'browser-native-tts':
       throw new Error(
@@ -314,6 +318,104 @@ async function generateQwenTTS(config: TTSModelConfig, text: string): Promise<TT
     audio: new Uint8Array(arrayBuffer),
     format: 'wav', // Qwen3 TTS returns WAV format
   };
+}
+
+/**
+ * Gemini TTS implementation (direct API call with FFmpeg PCM -> WAV conversion)
+ */
+async function generateGeminiTTS(
+  config: TTSModelConfig,
+  text: string,
+): Promise<TTSGenerationResult> {
+  const apiKey = config.apiKey;
+  if (!apiKey) {
+    throw new Error('API key required for Gemini TTS');
+  }
+
+  const speed = config.speed ?? 1.0;
+  const speedPrompt = buildSpeedPrompt(speed);
+  const promptText = speedPrompt ? `${speedPrompt} ${text}` : text;
+
+  const body = {
+    contents: [{ parts: [{ text: promptText }] }],
+    config: {
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoice: { voiceName: config.voice },
+        },
+      },
+      responseModalities: ['AUDIO'],
+      audioConfig: {
+        audioEncoding: 'LINEAR16',
+        sampleRateHertz: 24000,
+      },
+    },
+  };
+
+  const baseUrl = config.baseUrl || TTS_PROVIDERS['gemini-tts'].defaultBaseUrl;
+  const modelName = 'gemini-2.5-flash-preview-tts';
+
+  const response = await fetch(`${baseUrl}/models/${modelName}:generateContent?key=${apiKey}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    body: JSON.stringify(body),
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text().catch(() => response.statusText);
+    throw new Error(`Gemini TTS API error: ${response.status} ${errorText}`);
+  }
+
+  const pcmBuffer = await response.arrayBuffer();
+
+  const wavBuffer = await convertPcmToWav(new Uint8Array(pcmBuffer));
+
+  return {
+    audio: wavBuffer,
+    format: 'wav',
+  };
+}
+
+function buildSpeedPrompt(speed: number): string {
+  if (speed >= 0.5 && speed <= 1.2) return '';
+  if (speed > 1.5) return '[faster]';
+  if (speed > 1.2) return '[slightly faster]';
+  if (speed > 1.0) return '[a bit faster]';
+  if (speed < 0.8) return '[slower]';
+  if (speed < 0.5) return '[much slower]';
+  return '[slightly slower]';
+}
+
+function convertPcmToWav(pcmData: Uint8Array): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    const ffmpeg = spawn('ffmpeg', [
+      '-f',
+      's16le',
+      '-ar',
+      '24000',
+      '-ac',
+      '1',
+      '-i',
+      'pipe:0',
+      '-f',
+      'wav',
+      'pipe:1',
+    ]);
+
+    const chunks: Buffer[] = [];
+    ffmpeg.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+    ffmpeg.on('close', (code: number) => {
+      if (code === 0) {
+        resolve(Uint8Array.from(Buffer.concat(chunks)));
+      } else {
+        reject(new Error(`FFmpeg conversion failed with exit code ${code}`));
+      }
+    });
+    ffmpeg.on('error', (err: Error) => reject(err));
+
+    ffmpeg.stdin.write(Buffer.from(pcmData));
+    ffmpeg.stdin.end();
+  });
 }
 
 /**
